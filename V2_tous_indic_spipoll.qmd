@@ -1,0 +1,1880 @@
+---
+title: "V2_tous_indic_spipoll"
+editor: visual
+
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-title: "Sommaire"
+    toc-depth: 3
+    page-layout: full
+    embed-resources: true
+
+execute:
+  echo: true
+  message: false
+  warning: false
+  error: false
+---
+
+# IMPORT DE DONNEES & FORMATAGE
+
+## librairies R
+
+```{r librairies}
+# R 4.4.2
+library(cowplot) # 1.1.3
+suppressWarnings(suppressMessages(library(dplyr))) # 1.1.4
+suppressWarnings(suppressMessages(library(flexdashboard))) # 0.6.2
+library(fmsb) # 0.7.6
+library(ggplot2) # 3.5.1
+suppressWarnings(suppressMessages(library(here))) # 1.0.1
+suppressWarnings(suppressMessages(library(httr))) # 1.4.7
+library(jsonlite) # 1.8.9
+suppressWarnings(suppressMessages(library(plotly))) # 4.10.4
+suppressWarnings(suppressMessages(library(RMySQL))) # 0.10.29
+library(stringr) # 1.5.1
+library(tidyr)
+library(lubridate)
+library(sf)
+library(vegan)
+library(nanoparquet)
+library(stringr)
+library(GGally)
+
+```
+
+## Jeux de donnees externes
+
+Import des jeux de donnees externes permettant la constitution des referentiels.
+
+-   Intercommunalites
+
+-   Donnees biogeoregions
+
+-   Donnees Grandes regions ecologiques
+
+-   Donnees taxref
+
+-   Donnees de flore de Jean Cohen
+
+-   Donnees de couverture du sol OSO
+
+-   Emprise spatiale de la France metropolitaine
+
+### France metropolitaine
+
+```{r metropole}
+
+invisible(capture.output({france = read_sf(here::here("maps","metropole-version-simplifiee.geojson"), crs = 4326)}))
+
+```
+
+### Intercommunalites
+
+```{r couche publique des intercommunalites BD ADMIN EXPRESS}
+# couche ADMIN EXPRESS - polygones 
+invisible(capture.output({coord_epci <- st_read(here::here("maps/ADMIN-EXPRESS_3-2__SHP_WGS84G_FRA_2024-12-18/ADMIN-EXPRESS_3-2__SHP_WGS84G_FRA_2024-12-18/ADMIN-EXPRESS/1_DONNEES_LIVRAISON_2024-12-00243/ADE_3-2_SHP_WGS84G_FRA-ED2024-12-18/EPCI.shp"), quiet = TRUE) }))
+
+# recuperation des coordonnees des intercommunalites d'interet
+# coord_plaineco = coord_epci %>% filter(NOM == "Plaine Commune") # emprise de Plaine Commune
+coord_grand_paris = coord_epci %>% filter(NOM == "Metropole du Grand Paris") # emprise de la MGP
+```
+
+### Biogeoregions
+
+biogeoregions : objet spatial detaillant les biogeoregions telles qu'elles sont definies par l'UE.
+
+```{r couche publique des biogeoregions}
+# biogeoregions
+invisible(capture.output({biogeoregions = st_read("maps/region_biogeo_fr/region_biogeographique.shp") %>%
+  st_transform(crs = 4326) # passage du lambert 93 au WGS 84
+}))
+
+# certains sommets dupliques : on corrige les erreurs
+invalid_index <- which(!st_is_valid(biogeoregions))
+biogeoregions[invalid_index, ] <- st_make_valid(biogeoregions[invalid_index, ])
+
+
+biogeoregions = biogeoregions %>% mutate(biogeoreg = str_remove(N_DOMAINE, "\\(.*?\\)"))
+```
+
+### Greco
+
+Grandes Regions ECOlogiques telles que definies par l'IGN.
+
+Je realise certains regroupements de ces Greco : j'associe la 'corse' à la 'mediterrannee', les 'pyrenees' et 'alpes' au domaine 'alpin', et les 'vosges' au 'grand est semi-continental'.
+
+```{r}
+descri_greco = read.csv(here::here("maps/ser_l93/correspondance_greco_description.csv"), sep = ";")
+
+invisible(capture.output({data_greco =  st_read("maps/ser_l93/ser_l93.shp")  %>%
+  st_transform(crs = 4326) %>% # passage du lambert 93 au WGS 84
+  mutate(n_greco = str_sub(codeser, start = 1, end = 1)) %>%
+  na.omit()
+}))
+
+greco = data_greco %>%
+  group_by(n_greco) %>%
+  summarize(geom = st_union(geometry)) %>%
+  ungroup() %>%
+  left_join(descri_greco) %>%
+  mutate(greco = case_when(description == "corse" ~ "mediterrannee",
+                           description %in% c("pyrenees", "alpes") ~ "alpin",
+                           description %in% c("vosges") ~ "grand est semi-continental", 
+                           TRUE ~ description))
+
+rm(data_greco, descri_greco)
+
+```
+
+### TaxRef
+
+Import de la table TAXREF de patrinat, pour les plantes.
+
+```{r}
+taxref = read.delim("data/TAXREF_v18_2025/TAXREFv18.txt")
+
+```
+
+### Donnees de flore Jean Cohen
+
+A fait un travail de reanalyse de toutes les collections spipoll, permettant d'identifier avec Plantnet toutes les fleurs qui avaient ete identifiees manuellement avant 2019 ; il y a des sessions pour lesquelles les identifications ont donc change, et la colonne genus de ce df fait foi.
+
+```{r}
+flore_jean <- read_parquet("data/250130_coll_plants.parquet") 
+
+DT::datatable(head(flore_jean %>% select(collection_id, genus) %>% unique()))
+```
+
+### Donnees de couverture du sol = dt_protoc_oso
+
+dt_protoc_oso permet d'avoir pour chaque session de la BD spipoll les types de couverture du sol dans un rayon de 1km. La BD oso est un raster public distingant 23 categories de couverture du sol, qu'il est possible d'agglomerer pour simplifier l'information.
+
+![](data/oso_diagramme_couverture.png){fig-align="center" width="100%"}
+
+J'aggrège les couvertures du sols impermeables : im = urbain dense, urbain diffus, zones industrielles et commerciales, routes associe à chaque session_id un taux d'impermeabilisation (% de surface impermeabilisee) im (%) dans un rayon de 1 km
+
+***Table qui donne les informations de % d'impermeabilisation pour les sessions spipoll :***
+
+```{r child avec methode de calcul de la couverture du sol}
+# code qui realise ce calcul pour toutes les sessions spipoll
+# knitr::knit_child("maquette_V2_child_couverture_sol_spipoll.qmd", quiet = TRUE) #%>%
+#   # knitr::asis_output()
+
+```
+
+```{r pour aller plus vite table de donnees oso existante enregistree en local pour spipoll}
+# paysage local ----
+dt_protoc_oso = readRDS("data/dt_spipoll_oso_calcul_1000.rds") %>%
+  as.data.frame() %>%
+  unique() %>%
+  select(session_id, im) %>%
+  unique()
+
+
+DT::datatable(head(dt_protoc_oso ))
+```
+
+## Import des donnees spipoll
+
+Après import des donnees spipoll, je les modifie pour aboutir à la BD qui va servir de base à la construction d'autres BD.
+
+**df_spipoll_brut = donnees brutes**
+
+Import des donnees depuis le serveur Mosaic.
+
+```{r import des donnees spipoll de la BD MOSAIC}
+dt_spipoll_brut = readRDS("data/dt_spipoll_tot_2025_05_19.rds")
+
+DT::datatable(head(dt_spipoll_brut))
+
+
+```
+
+Doit contenir les colonnes `r colnames(dt_spipoll_brut)`.
+
+### df_spipoll_coord = df spipoll spatialise
+
+On produit df_spipoll_spatial, une table avec les coordonnees des sessions spipoll.
+
+```{r df spipoll spatialise}
+df_spipoll_coord <- dt_spipoll_brut %>% 
+  select(session_id, longitude, latitude) %>% 
+  distinct() %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_join(france, left = F) 
+
+
+```
+
+### dt_spipoll_tot = filtre et formatage sur les donnees brutes
+
+Production de la table contenant toutes les observations spipoll et toutes les informations liees à ces sessions. Modifications par rapport à la BD brute :
+
+-   On ajoute des colonnes qui decrivent les ordres des insectes
+
+-   S'il n'y a pas d'insecte : observation_id = NA
+
+-   On filtre les sessions anterieures à 2009
+
+-   On cree les colonnes jour, annee, mois, numero de semaine
+
+-   Filtre sur les taxons non reconnus taxon = "Insecte inconnu" ou taxon = "Je ne sais pas".
+
+***Table de correspondances des ordres d'insectes et leur simplification***
+
+```{r}
+df_ordre_simple = data.frame(insecte_ordre = unique(dt_spipoll_brut$insecte_ordre) %>%  na.omit(), ordre_simple = c("Abeilles, guêpes, fourmis, etc.", "Mouches", "Grillons, sauterelles et criquets", "Scarabees, coccinelles, carabes, etc.", "Punaises, cigales, pucerons, etc.", "Araignees", "Papillons", "Collemboles", "Nevroptères", "Faucheux", "Mouche-scorpion, panorpe, etc.", "Perce-oreille", "Mouche-serpent", "Ephemères", "Blattes"))
+
+DT::datatable(df_ordre_simple)
+```
+
+***BD spipoll de base***
+
+```{r modification de la BD spipoll}
+df_spipoll_temp = dt_spipoll_brut  %>% 
+  
+  # creation colonne observation_id
+  mutate(observation_id = case_when(is.na(insecte_photo_1) & is.na(insecte_photo_2) ~ NA_integer_,
+                                    TRUE ~ row_number())) %>%
+  # on renomme la colonne insecte_fr
+  rename(taxon = insecte_fr)
+
+
+
+# import des donnees
+df_spipoll_temp1 <- df_spipoll_temp %>%
+  
+  #conserver uniquement les donnees depuis 2010
+  filter(year(session_date) > 2009) %>%
+  mutate(  #colonne annee de la collection
+    jour = day(session_date),
+    annee = year(session_date),
+    mois = month(session_date),
+    num_semaine = week(session_date),
+    #colonne groupe taxonomique
+    groupes = ifelse(insecte_ordre %in% c("Blattodea",
+                                          "Dermaptera",
+                                          "Mecoptera",
+                                          "Neuroptera",
+                                          "Opiliones",
+                                          "Orthoptera",
+                                          "Ephemeroptera",
+                                          "Collembola",
+                                          "Raphidioptera"), 
+                     "Autres", 
+                     NA)) %>%
+  left_join(df_ordre_simple)
+
+
+
+
+
+# Modification des niveaux de facteur
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Diptera"),]$groupes <- "Diptères"
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Hymenoptera"),]$groupes <- "Hymenoptères"
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Coleoptera"),]$groupes <- "Coleoptères"
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Lepidoptera"),]$groupes <- "Lepidoptères"
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Hemiptera"),]$groupes <- "Hemiptères"
+df_spipoll_temp1[which(df_spipoll_temp1$insecte_ordre == "Araneae"),]$groupes <- "Arachnides"
+df_spipoll_temp1[which(is.na(df_spipoll_temp1$insecte_ordre)),]$groupes <- "Non attribue"
+
+# les NAs du champ "taxon" pour lesquels on a un identifiant d'observation sont attribuees à "Insecte inconnu"
+df_spipoll_temp1$taxon[which(is.na(df_spipoll_temp1$taxon) & !is.na(df_spipoll_temp1$observation_id))] <- "Insecte inconnu"
+
+
+# #remplacer les NAs par des zeros dans les champs 'protocole_long' et 'nb_validations'
+# dt_spipoll$protocole_long[is.na(dt_spipoll$protocole_long)] <- 0
+df_spipoll_temp1$nb_validation[is.na(df_spipoll_temp1$nb_validation)] <- 0
+
+
+dt_spipoll_tot = df_spipoll_temp1  %>%
+# filtre sur les taxons non reconnus
+  filter(!taxon %in% c("Insecte inconnu", "Je ne sais pas")) %>%
+  filter(session_id %in% df_spipoll_coord$session_id)
+
+rm(dt_spipoll_brut, df_spipoll_temp, df_spipoll_temp1)
+
+DT::datatable(head(dt_spipoll_tot))
+
+```
+
+## Tables outils
+
+-   Je cree une BD flore qui associe à chaque session_id un genre de plante et une famille de plante pour la plante etudiee.
+
+-   Je recupère les sessions qui ont lieu sur le Village des Athlètes et le Village des medias.
+
+### df_spipoll_flore = donnees flore
+
+Cette fonction vise à la construction d'une table dt_spipoll_flore contenant le genre, l'espèce et la famille botanique des fleurs des collections.
+
+-   On joint à la table spipoll (dt_spipoll_tot) la table flore de Jean Cohen qui nous donne les genres (genus) associes à chaque session.
+-   On joint à cette table la table taxref, ce qui nous permet d'avoir les familles associees à chaque sessions.
+-   On gère les NA restant en allant recuperer manuellement dans la colonne plante_sc les genres (1er mot de la cellule, en verifiant que c'est bien un genre valide grâce à taxref), ou en associant manuellement les genres et familles aux regroupements de plante (table de correspondances).
+
+***Table de correspondance pour les regroupements de plantes :***
+
+```{r}
+
+table_corresp_flore = data.frame(plante_sc = c( "Les Crucifères jaunes", 
+                                                "Les Composees à fleurs jaunes à port dresse",
+                                                "Les Orchidees à fleurs roses ou pourpres en epi",
+                                                "Les Renoncules jaunes terrestres",
+                                                "Les Marguerites",
+                                                "Les Iris bleus-violets",
+                                                "Les Lavandes",
+                                                "Les Pulsatilles violettes",
+                                                "Les Centaurees à fleurs violettes",
+                                                "Les Ails",
+                                                "Les Cerisiers",
+                                                "Les Campanules à port dresse",
+                                                "Les Renouees à très petites fleurs en epi",
+                                                "Abelia x grandiflora",
+                                                "Les Abricotiers, Pruniers et Amandiers"), 
+                                 
+                                 genus = c("Les Crucifères jaunes-session_id", # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+                                           "Asteraceae-session_id", # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+                                           "Orchidaceae-session_id", # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+                                          "Ranunculus",
+                                          "Leucanthemum",
+                                          "Iris",
+                                          "Lavandula",
+                                          "Pulsatilla",
+                                          "Centaurea",
+                                          "Allium",
+                                          "Prunus",
+                                          "Campanula",
+                                          "Polygonum",
+                                          "Abelia",
+                                          "Prunus"),
+                                 FAMILLE = c( "Brassicaceae",
+                                              "Asteraceae",
+                                              "Orchidaceae",
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_,
+                                              NA_character_    ))
+
+                                          
+
+DT::datatable(table_corresp_flore)
+
+
+
+
+```
+
+Pour avoir les genres et familles valides, il faut considerer les lignes de taxref pour lesquelles CD_NOM = CD_REF.
+
+***Table qui associe à chaque session un genre et une famille***
+
+```{r}
+#' Cette fonction permet à partir de la table  dt_spipoll choisie de produire une table dt_spipoll_plante qui correspond aux infos sur le genre, ordre et la famille botanique auxquelles appartient la fleur utilisee pour la collection*
+#' 
+#' @param  dt_spipoll le df contenant les colonnes session_id, plante_sc, plante_long_name, session_date
+#'
+#' @returns un df contenant les colonnes session_id, plante_long_name, plante_sc, CD_REF, CLASSE, ORDRE, FAMILLE, RANG, genus, CD_NOM, qui donne par session le genre (genus), la famille (FAMILLE) de la plante observee.    
+
+func_dt_spipoll_plante = function(dt_spipoll) {
+  
+# 1 _ lecture BD Jean Cohen (Thèse CESCO 2024-...). 
+  flore_taxo <- flore_jean %>% 
+    select(collection_id, collection_date, plante_sc, genus) %>%
+    # harmonisation des noms de colonne
+    rename(session_id = collection_id, session_date = collection_date) %>% 
+    mutate(session_id = as.integer(gsub("\u202F", "", session_id)), session_date = ymd(as.Date(session_date))) # supprime les espaces insecables
+  
+ 
+# 2_ lecture TAXREF - genres - on ne garde que les genres valides   
+  # taxref permet d'obtenir la famille botanique à partir du genre de la plante
+  taxref_flore_genre = taxref %>% 
+    filter(REGNE == "Plantae", RANG %in% c("GN")) %>% # on ne garde que les genres
+    filter(CD_NOM == CD_REF) %>% # on ne garde que les genres valides
+    select(CLASSE, ORDRE, FAMILLE, RANG, LB_NOM, CD_NOM, CD_REF) %>%
+    rename(genus = LB_NOM) %>% 
+    unique()
+  
+  
+# 3 _ Recuperation des plantes observees pour chaque collection spipoll et jointure avec les donnees de Jean Cohen pour avoir les infos sur le genre de chaque plante (info qu'il a verifiees) 
+  dt_spip_plant = dt_spipoll %>% 
+    select(session_id, plante_sc, plante_long_name, session_date) %>%
+    unique() %>%
+    mutate(session_date = ymd(as.Date(session_date))) %>%
+    #jointure table Jean
+    left_join(flore_taxo) 
+  
+# gestion des genus NA restants suite à cette operation
+  
+  # table des plantes dont le genre est connu
+  dt_spip_plant_sansna = dt_spip_plant %>% 
+    filter(!is.na(genus))
+  
+  # table des plantes dont le genre est inconnu
+  # technique 1 : on recupère le genre à partir du premier mot des cellules de la colonne plante_sc et on verifie dans TAXREF s'il s'agit d'un genre valide
+  dt_spip_plant_na = dt_spip_plant %>% 
+    filter(is.na(genus)) %>%
+    mutate(genus =  word(plante_sc, 1)) %>%
+    mutate(genus_valide = case_when(genus %in%  taxref_flore_genre$genus ~ 1,
+                                    TRUE ~ 0
+                                      ),
+           genus = case_when(genus_valide ==  0 ~NA,
+                             TRUE ~ genus)) %>%
+    select(-genus_valide)
+
+
+  
+  # 4 _ jointure avec taxref pour avoir les familles associees aux genus
+  dt_spip_plant_corrige = dt_spip_plant_sansna %>%
+    rbind(dt_spip_plant_na) %>%
+    left_join(taxref_flore_genre) %>%
+    select(session_id, plante_long_name, plante_sc, CD_REF, genus, FAMILLE)
+
+  
+  # 5 _ NA restants --> on gère manuellement les regroupements de taxons cf "Les crucifères jaunes"
+  dt_spip_plant_na_restants <- dt_spip_plant_corrige %>%
+    filter(is.na(genus)) %>%
+    filter(!plante_long_name %in% c("Plante inconnue", "Je ne sais pas")) %>%
+    mutate(
+      # gestion format "blablabla (Genre sp)"
+      genus_extr =  str_extract(plante_sc, "\\(([A-Z][a-zA-ZeèêëàâîïôöûüçeÈÊËÀÂÎÏÔÖÛÜÇ-]+) sp\\)"), 
+      genus= str_extract(genus_extr, "(?<=\\()[A-Z][\\p{L}-]+(?=\\s*spp?\\.?\\s*\\))") ,
+      
+      genus = case_when(
+        str_starts(plante_sc, "Les Crucifères jaunes") ~ paste0("Les Crucifères jaunes", session_id), # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+        str_starts(plante_sc, "Les Composees à fleurs jaunes à port dresse") ~ paste0("Asteraceae", session_id), # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+        str_starts(plante_sc, "Les Orchidees à fleurs roses ou pourpres en epi") ~ paste0("Orchidaceae", session_id), # pour pas que ça soit NA et que l'on puisse quand même considerer le niveau FAMILLE
+        
+        str_starts(plante_sc, "Les Renoncules jaunes terrestres") ~ "Ranunculus",
+        str_starts(plante_sc, "Les Marguerites") ~ "Leucanthemum",
+        str_starts(plante_sc, "Les Iris bleus-violets") ~ "Iris",
+        str_starts(plante_sc, "Les Lavandes") ~ "Lavandula",
+        str_starts(plante_sc, "Les Pulsatilles violettes") ~ "Pulsatilla",
+        str_starts(plante_sc, "Les Centaurees à fleurs violettes") ~ "Centaurea",
+        str_starts(plante_sc, "Les Ails") ~ "Allium",
+        str_starts(plante_sc, "Les Cerisiers") ~ "Prunus",
+        str_starts(plante_sc, "Les Campanules à port dresse") ~ "Campanula",
+        str_starts(plante_sc, "Les Renouees à très petites fleurs en epi") ~ "Polygonum",
+        str_starts(plante_sc, "Abelia x grandiflora") ~ "Abelia",
+        str_starts(plante_sc, "Les Abricotiers, Pruniers et Amandiers") ~ "Prunus",
+        TRUE ~ genus  
+      ),
+      
+      FAMILLE = case_when(
+        str_starts(plante_sc, "Les Crucifères jaunes") ~ "Brassicaceae",
+        str_starts(plante_sc, "Les Composees à fleurs jaunes à port dresse") ~ "Asteraceae",
+        str_starts(plante_sc, "Les Orchidees à fleurs roses ou pourpres en epi") ~ "Orchidaceae",
+        TRUE ~ FAMILLE  
+      )
+    ) %>%
+    mutate(genus = case_when(
+          is.na(genus) & str_count(plante_sc, "\\S+") == 2 ~ word(plante_sc, 1),
+          TRUE ~ genus
+        )) %>% select(-genus_extr)
+
+
+  # jointure avec TAXREF en distingant ce qu'on a reussi à determiner au niveau famille de ce qu'on a au niveau du genus
+  join_na_restants_genre  =  dt_spip_plant_na_restants %>%
+    filter(!is.na(genus)) %>%
+    select(session_id, genus) %>%
+    unique() %>%
+    left_join(taxref_flore_genre) %>%
+    filter(CD_NOM == CD_REF)
+  
+  
+  
+   # 6_  df final
+  dt_final = dt_spip_plant_corrige %>%
+    filter(!session_id %in% dt_spip_plant_na_restants$session_id) %>%
+    bind_rows(dt_spip_plant_na_restants) %>%
+    filter(!session_id %in% join_na_restants_genre$session_id) %>%
+    bind_rows(join_na_restants_genre) %>%
+    select(-ORDRE, -RANG, -CD_NOM, -CLASSE)
+  
+  
+  return(dt_final)
+  
+}
+
+# toutes les sessions, même celles qui ne contiennent aucun taxon valide
+df_spipoll_flore = func_dt_spipoll_plante(dt_spipoll = dt_spipoll_tot)
+
+DT::datatable(head(df_spipoll_flore))
+
+```
+
+```{r }
+# especes_plantes = dt_ref_national %>% 
+#   group_by(plante_sc) %>% 
+#   reframe(nb_session = n_distinct(session_id))
+
+```
+
+### df_temp_VA = transects du Village des athlètes et releves
+
+df temporaires pour VA et VM, ne contiennent pas les referentiels choisis pour les sessions, donc ces df ne peuvent pas servir au calcul des indicateurs necessitant un referentiel. Utiliser à la place df_VA & df_VM. Simple recuperation des sessions locales.
+
+**coord_plaine_nature = coordonnees Plaine Nature**
+
+coord_plaine_nature : Emprise du site Plaine Nature, aussi appele Village des Athlètes ou VA.
+
+```{r data Plaine Nature}
+# emprise spatiale Plaine Nature
+json_plaine_nature = '{"type": "FeatureCollection","name": "villageAthletes","crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:OGC:1.3:CRS84" } },"features": [{ "type": "Feature", "properties": { }, "geometry": { "type": "MultiPolygon", "coordinates": [ [ [ [ 2.328302397552035, 48.922067901345237 ], [ 2.32981567138738, 48.923334320437128 ], [ 2.331231071790587, 48.924828257922385 ], [ 2.333060552098988, 48.92644581533628 ], [ 2.333745666123945, 48.926989936022409 ], [ 2.336877615952319, 48.925862115645039 ], [ 2.337186293699827, 48.926168806163972 ], [ 2.338014453510215, 48.925886848821236 ], [ 2.337291695857513, 48.925293249211663 ], [ 2.339234107049149, 48.924214858534825 ], [ 2.339776175288675, 48.923878475026783 ], [ 2.339023302733777, 48.923294745326601 ], [ 2.339994508329595, 48.922775319093915 ], [ 2.338887785673895, 48.922072848357288 ], [ 2.339836405093066, 48.921637509420734 ], [ 2.340626921275709, 48.922325145322304 ], [ 2.341515310890487, 48.921860126396467 ], [ 2.339746060386478, 48.920489779489607 ], [ 2.33878238351621, 48.919737804199627 ], [ 2.339490083717814, 48.919391495982325 ], [ 2.338661923907426, 48.917748972880204 ], [ 2.337961752431371, 48.916917796030702 ], [ 2.335770893296619, 48.917734130557733 ], [ 2.336331783350018, 48.918379767508057 ], [ 2.335240118145416, 48.918780503486708 ], [ 2.335371870842523, 48.918931397065208 ], [ 2.335940289621471, 48.918745872109326 ], [ 2.336663047274172, 48.91967348999794 ], [ 2.335443393735239, 48.920024743475018 ], [ 2.334521124855489, 48.919502809599713 ], [ 2.334411958335029, 48.919505283232859 ], [ 2.333275120777133, 48.919992586569272 ], [ 2.332469547143393, 48.920331469843077 ], [ 2.332160869395885, 48.920000007395508 ], [ 2.330542193402855, 48.920949864051636 ], [ 2.328121708138859, 48.921926911295728 ], [ 2.328302397552035, 48.922067901345237 ] ] ] ] } }]}'
+
+
+coord_plaine_nature = st_read(
+  dsn = json_plaine_nature,
+  quiet = TRUE
+) %>% 
+  mutate(NOM = "plaine_nature")
+
+```
+
+**Plaine Nature**
+
+```{r jointure emprise SOLIDEO et VA}
+df_temp_VA = df_spipoll_coord %>%
+  st_join(coord_plaine_nature) %>%
+  filter(!is.na(NOM)) %>%
+  left_join(dt_protoc_oso) %>%
+  left_join(dt_spipoll_tot)
+
+
+```
+
+### df_temp_VM = transects du Village des Medias et releves
+
+df temporaires pour VA et VM, ne contiennent pas les referentiels choisis pour les sessions, donc ces df ne peuvent pas servir au calcul des indicateurs necessitant un referentiel. Utiliser à la place df_VA & df_VM. Simple recuperation des sessions locales.
+
+**coord_1001_voisins = coordonnees 1001 voisins**
+
+coord_1001_voisins : Emprise du site 1001 Voisins, aussi appele Village des Medias ou VM.
+
+```{r data 1001 voisins}
+# emprise spatiale 1001 voisins
+json_1001_voisins = '{"type": "FeatureCollection","name": "villageMedias","crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:OGC:1.3:CRS84" } },"features": [{ "type": "Feature", "properties": { }, "geometry": { "type": "MultiPolygon", "coordinates": [ [ [ [ 2.420072557139776, 48.943024583355111 ], [ 2.420073023091361, 48.943019380665795 ], [ 2.420067979421824, 48.943018487004629 ], [ 2.420063769199778, 48.943012880064778 ], [ 2.420062648382413, 48.943017542425913 ], [ 2.419853817681765, 48.942792045255153 ], [ 2.419349393069956, 48.942742595638627 ], [ 2.418965428066935, 48.942421171936957 ], [ 2.418878847723117, 48.942445896910577 ], [ 2.418167383158698, 48.941896999613682 ], [ 2.418240788232805, 48.9415916419726 ], [ 2.418090213721817, 48.941421036485124 ], [ 2.418216319874769, 48.941142874113687 ], [ 2.418348072571884, 48.941061279524 ], [ 2.41838571619963, 48.9406978110948 ], [ 2.419277870177235, 48.939142841017727 ], [ 2.419797352240144, 48.939268946538014 ], [ 2.420369535381899, 48.939120587069297 ], [ 2.420130075744921, 48.938710898976481 ], [ 2.421566602744255, 48.938299656704928 ], [ 2.421472493674887, 48.938156239773946 ], [ 2.421431085684365, 48.937970786235013 ], [ 2.421427321321591, 48.937931222724195 ], [ 2.421865869584844, 48.937875895574457 ], [ 2.422385116374816, 48.937819177454948 ], [ 2.421165462835882, 48.93592008779553 ], [ 2.420194257240064, 48.93620693409509 ], [ 2.418898466938361, 48.9344919564561 ], [ 2.418503449222627, 48.934288066621242 ], [ 2.418390587018131, 48.934288066621242 ], [ 2.417656982688909, 48.934573512156931 ], [ 2.417559203297922, 48.934700972633571 ], [ 2.418556759433161, 48.936048674271575 ], [ 2.417438037871099, 48.936412949305087 ], [ 2.41696466925218, 48.935812056353456 ], [ 2.416783979838995, 48.935767545476715 ], [ 2.415569972844152, 48.938260093454787 ], [ 2.418285960586102, 48.93892617368131 ], [ 2.418014691193634, 48.940914934347788 ], [ 2.417875645043659, 48.941176253680126 ], [ 2.417160416116465, 48.941482850134911 ], [ 2.418357483478821, 48.942489165584945 ], [ 2.419071862013785, 48.943142740749323 ], [ 2.416245675962213, 48.944625355205332 ], [ 2.414223150117127, 48.942834970265309 ], [ 2.412908305434752, 48.943906125930063 ], [ 2.414279581219374, 48.945333062294772 ], [ 2.414364227872746, 48.945388656392268 ], [ 2.414550450510164, 48.945414600283222 ], [ 2.414714100706683, 48.945470194289918 ], [ 2.414866464682752, 48.945614738417362 ], [ 2.414826962911178, 48.945718513430165 ], [ 2.414719743816907, 48.945840819418201 ], [ 2.414539164289713, 48.945911237881383 ], [ 2.414279581219374, 48.946615417047866 ], [ 2.413777344409368, 48.947252875934325 ], [ 2.413698340866222, 48.947430769984116 ], [ 2.413681411535547, 48.947534541220314 ], [ 2.414019998149034, 48.948134927707542 ], [ 2.414742316257807, 48.947986684802096 ], [ 2.416796408379629, 48.94761607561162 ], [ 2.416677903064908, 48.947226932999065 ], [ 2.416785122159179, 48.947152810252604 ], [ 2.416852839481876, 48.946934147509033 ], [ 2.416993917237496, 48.946615417047866 ], [ 2.417360719402107, 48.946341158974974 ], [ 2.421085172150464, 48.944373127777325 ], [ 2.420072557139776, 48.943024583355111 ] ] ] ] } }]}'
+
+
+coord_1001_voisins = st_read(
+  dsn = json_1001_voisins,
+  quiet = TRUE
+) %>% 
+  mutate(NOM = "1001_voisins")
+
+```
+
+**1001 voisins**
+
+actuellement pas de transects sur le site 1001 voisins donc la table de donnees transect\_... sont vides.
+
+```{r jointure emprise SOLIDEO et VM}
+# df_temp_VM = df_spipoll_coord %>%
+#   st_join(coord_1001_voisins) %>%
+#   filter(!is.na(NOM)) %>%
+  # left_join(dt_spipoll_tot)
+```
+
+Comme il n'y a pas encore de transect sur les sites SOLIDEO, ceux-ci viennent combler le manque pour faire un test.
+
+```{r donnee de remplacement VM}
+df_temp_VM = dt_spipoll_tot %>%
+  filter(session_id %in% c(63432, 63434, 2)) %>%
+  left_join(dt_protoc_oso)
+
+
+
+```
+
+# CALCUL DU REFERENTIEL
+
+Après avoir recupere les donnees necessaires, on calcule de façon automatisee le referentiel pour les sessions locales.
+
+Le referentiel correspond à l'ensemble des sessions "comparables" aux sessions locales. Ce sont des sessions pour lesquelles il va faire sens de comparer les valeurs des indicateurs obtenues à l'echelle des sites solideo avec la valeur des indicateurs calcules pour ces sessions.
+
+Pour construire ces referentiels il faut selectionner les sessions adequates. Cette selection se base sur plusieurs critères dans le cas de spipoll :
+
+-   la plante etudiee et son rang taxonomique : genre ou espece
+-   saison de l'annee
+-   taux d'impermeabilisation
+-   region ecologique : biogeoregion ou greco
+
+Ces critères sont classes par ordre d'impact sur les insectes observes.
+
+Ainsi, l'ordre de priorite des critères est celui-ci :
+
+**plante** (especes \> genre) \> **saison** \> **taux d'impermeabilisation** \> **region ecologique** (greco \> biogeoregion)
+
+En combinant ces critères on obtient plusieurs referentiels possibles et ils sont classes par ordre de priorite grâce à un score :
+
+![](image/criteres_spipoll_ref.png){fig-align="center" width="100%"} *tableau 1 : critères de formation des referentiels et combinaisons possibles, ainsi que leur score de priorite.*
+
+## 1\_ table de donnees pour construire les referentiels
+
+Differents jeux de donnees sont necessaires au calcul des referentiels :
+
+-   dt_ref_national : jeu de donnees spipoll nettoye, regroupe les sessions susceptibles de former un referentiel.
+
+-   dt_protoc_oso_VA & dt_protoc_oso_VA_valide : jeu de donnees nationaux avec une colonne supplementaire indiquant si la session a une couverture du sol similaire à celle du Village des Athlètes. Une version de la table prend toutes les sessions du jeu de donnees national, l'autre ne considère que les sessions qui peuvent servir à la construction d'un referentiel (appartiennent à la table dt_ref_national
+
+-   dt_protoc_oso_VM & dt_protoc_oso_VM_valide : idem Village des Medias.
+
+-   dt_protoc_biogeo : Sessions de l'ensemble du jeu de donnees spipoll et les biogeoregions dans lesquelles elles se trouvent.
+
+-   dt_protoc_greco : Sessions de l'ensemble du jeu de donnees spipoll et les greco dans lesquelles elles se trouvent.
+
+### dt_ref_national = donnees nettoyees du jeu national
+
+On nettoie les sessions :
+
+-   Filtre sur les observations qui ne sont pas validees 3 fois (garder les sessions où aucun animal n'a ete observe)
+
+-   filtre sur les sessions qui font une duree differente de 20 min
+
+-   filtre sur les outliers de richesse en espèces par session en calculant le range interquartile et en appliquant un facteur k = 1.5 pour le calcul des seuils de outliers (on garde les donnees de richesse comprises dans l'intervalle \[ q\[1\] - k \* iqr ; q\[2\] + k \* iqr\], avec iqr = range interquartile, q\[1\] le premier quartile, q\[2\] le 3e quartile).
+
+**dt_spipoll_tot_valid = observations valides**
+
+```{r}
+# taxons valides 3 fois
+dt_spipoll_tot_valid = dt_spipoll_tot %>% 
+  filter(nb_validation == 3)
+
+# on recupère les sessions vides
+df_session_sans_obs_tot = dt_spipoll_tot %>% 
+  filter(is.na(observation_id))
+
+# jointure des sessions vides et des sessions valides
+dt_spipoll_tot_valid = rbind(dt_spipoll_tot_valid, df_session_sans_obs_tot)
+
+rm(df_session_sans_obs_tot)
+```
+
+**Duree de la session**
+
+filtre sur les sessions qui ont une duree differente de 20 min
+
+```{r duree}
+dt_duree = dt_spipoll_tot_valid %>% select(session_id, collection_heure_debut, collection_heure_fin) %>% unique() %>% mutate(duree = difftime(collection_heure_fin, collection_heure_debut)) %>% filter(duree == 1200) 
+```
+
+**Richesse en espèces : exclusion des outliers**
+
+```{r clean richesse et abondance}
+
+df_temp_ref = dt_spipoll_tot_valid %>%
+  # filtre sur la duree
+  filter(session_id %in% dt_duree$session_id) %>%
+  # calcul de la richesse specifique par session
+  group_by(session_id) %>%
+  mutate(richesse = case_when(is.na(observation_id) ~ 0, 
+                              TRUE ~ n_distinct(taxon))) %>%
+  ungroup() 
+
+# enlever les outlier pour la richesse 
+k = 1.5
+q <- stats::quantile(df_temp_ref %>% select(session_id, richesse) %>% unique() %>% select(richesse), c(0.25, 0.75), na.rm = TRUE)
+iqr <- q[2] - q[1]
+    
+lower = q[1] - k * iqr
+upper = q[2] + k * iqr
+
+
+dt_ref_national = df_temp_ref %>%
+  filter(richesse >= lower & richesse <= upper)
+
+
+DT::datatable(head(dt_ref_national))
+# pourcentage des donnees conservees après ce filtre : 
+# print(round(100 * length(unique(dt_ref_national$session_id)) / length(unique(df_temp_ref$session_id)), 1))
+```
+
+### dt_protoc_oso_VA & dt_protoc_oso_VA_valide
+
+A partir de dt_protoc_oso on a l'information sur le taux d'impermeabilisation dans un buffer de 1km du site considere et pour toutes les autres sessions du jeu de donnees spipoll.
+
+dt_protoc_oso_VA = table de donnees contenant l'ensemble des sessions du jeu de donnees national qui renseigne pour chaque session si elle appartient à l'intervalle +- 15% du taux d'impermeabilisation du site considere (cette information est indiquee dans la colonne paysage_local).
+
+dt_protoc_oso_VA_valide = table contenant seulement les sessions qui peuvent constituer un referentiel, à partir de dt_ref_national. Cette table indique pour ces sessions si elles appartiennent à l'intervalle +- 15% du taux d'impermeabilisation du site considere.
+
+```{r}
+dt_protoc_oso_VA = dt_protoc_oso %>% 
+  mutate(paysage_local = case_when(im >= mean(df_temp_VA$im) - 0.15 & im <= mean(df_temp_VA$im) + 0.15 ~ "urbain+",
+                                   TRUE ~ "autre"))
+
+
+dt_protoc_oso_VA_valide = dt_protoc_oso_VA %>% 
+  filter(session_id %in% unique(dt_ref_national$session_id))
+
+DT::datatable(head(dt_protoc_oso_VA_valide))
+
+```
+
+### dt_protoc_oso_VM & dt_protoc_oso_VM_valide
+
+idem VA.
+
+```{r}
+
+dt_protoc_oso_VM = dt_protoc_oso %>% 
+  mutate(paysage_local = case_when(im >= mean(df_temp_VM$im) - 0.15 & im <= mean(df_temp_VM$im) + 0.15 ~ "urbain+", 
+         TRUE ~ "autre"))
+
+dt_protoc_oso_VM_valide = dt_protoc_oso_VM %>% 
+  filter(session_id %in% unique(dt_ref_national$session_id))
+```
+
+### dt_protoc_biogeo = information sur les biogeoregions associees à chaque session
+
+Asocciation de chaque session à la biogeoregion correspondante.
+
+```{r df_spipoll_biogeo}
+# biogeoregions
+dt_protoc_biogeo = dt_spipoll_tot %>% 
+  left_join(df_spipoll_coord) %>%
+  st_as_sf() %>%
+  st_join(biogeoregions) %>%
+  as.data.frame() %>% 
+  select(session_id, biogeoreg) %>%
+  unique()
+
+```
+
+### dt_protoc_greco
+
+Association de chaque session à la Grande Region ECOlogique correspondante.
+
+```{r}
+# greco  
+dt_protoc_greco = dt_spipoll_tot %>%
+  left_join(df_spipoll_coord) %>%
+  st_as_sf() %>%
+  st_join(greco) %>%
+  as.data.frame() %>% 
+  select(session_id, description) %>%
+  rename(greco = description) %>%
+  unique()
+```
+
+### dt_protoc_MGP
+
+On annote les sessions qui se trouvent dans l'emprise de la MGP.
+
+```{r}
+# greco  
+dt_protoc_MGP = dt_spipoll_tot %>%
+  left_join(df_spipoll_coord) %>%
+  st_as_sf() %>%
+  st_join(coord_grand_paris) %>%
+  as.data.frame() %>% 
+  select(session_id, NOM) %>%
+  rename(mgp = NOM) %>%
+  unique() 
+```
+
+## 2\_ boucle de calcul
+
+Les tables de donnees precedentes sont combinees pour former une super table qui donne par session l'information de :
+
+-   biogeoregion
+
+-   greco
+
+-   taux d'impermeabilisation (appartient au range de +- 15 % autour de la valeur im du site considere ou non)
+
+-   le genre de la plante etudiee
+
+-   l'espèce de la plante etudiee
+
+-   la saison à laquelle la session a ete effectuee
+
+-   une echelle administrative : la metropole du grand paris
+
+Une boucle de calcul permet de combiner ces critères pour former les referentiels potentiels. Puis par session locale est calcule le referentiel auquel elle doit être comparee.
+
+![](image/criteres_spipoll_ref.png){fig-align="center" width="100%"}
+
+### Combinaison des criteres par session
+
+Par session, tous ces critères sont combines pour former toutes les combinaisons de referentiel possible selon le tableau precedent (tableau 1) et qui leur associe le score de priorite adapte.
+
+```{r combi de criteres}
+# Fonction qui permet de creer par session les differents referentiels possibles en combinant les critères des differentes colonnes. A chaque combinaison est associe un score de finesse du referentiel.
+
+func_combi_criteres_ref = function(dt_protocole_oso) {
+  
+  df_merge = dt_protocole_oso %>%
+    # select(-geometry) %>%
+    left_join(df_spipoll_flore) %>%
+    # select(session_id, info_rang_garde, paysage_local) %>% 
+    left_join(dt_protoc_greco) %>%
+    left_join(dt_protoc_biogeo) %>%
+    left_join(dt_spipoll_tot) %>%
+    left_join(dt_protoc_MGP) %>%
+
+
+    # creation d'une colonne saison a prendre en compte dans les combinaisons de criteres
+    mutate(saison = case_when(mois %in% (1:2) ~ "hiver", mois == 12 & jour %in% (21:31) ~ "hiver", mois == 3 & jour %in% (1:21) ~ "hiver",
+                                      mois %in% (4:5) ~ "printemps", mois == 3 & jour %in% (21:31) ~ "printemps", mois == 6 & jour %in% (1:21) ~ "printemps",
+                                      mois %in% (7:8) ~ "ete", mois == 6 & jour %in% (21:30) ~ "ete", mois == 9 & jour %in% (1:21) ~ "ete",
+                                      TRUE ~"automne")) %>%
+  
+
+    
+# creation de toutes les combinaisons
+    mutate(
+
+            # mesure de la taille des referentiels pour le rang GENRE --> il faut utiliser ces colonnes pour avoir le bons chiffre de la taille des referentiels, et non pas le nombre de sessions concernees par le referentiel localement
+      combi_genreP_saison_CS_MGP = paste0("7", genus,"---", saison, "---", paysage_local,"---", mgp),
+      combi_genreP_saison_CS_greco = paste0("8", genus,"---", saison, "---", paysage_local,"---", greco),
+      combi_genreP_saison_CS_biogeo = paste0("9", genus,"---", saison, "---", paysage_local,"---", biogeoreg),
+      combi_genreP_saison_CS = paste0("10",genus,"---", saison, "---", paysage_local),
+      combi_genreP_saison = paste0("11", genus,"---", saison),
+      combi_genreP = paste0("12", genus), 
+
+      
+      # mesure de la taille des referentiels pour le rang espece --> lorsque les referentiels sont au niveau de l espece --> il faut utiliser ces colonnes pour avoir le bons chiffre de la taille des referentiels, et non pas le nombre de sessions concernees par le referentiel localement
+      combi_espP_saison_CS_MGP = paste0("1", plante_sc, "---", saison, "---", paysage_local,"---", mgp),
+      combi_espP_saison_CS_greco = paste0("2", plante_sc, "---", saison, "---", paysage_local,"---", greco),
+      combi_espP_saison_CS_biogeo = paste0("3", plante_sc,"---", saison, "---", paysage_local,"---", biogeoreg),
+      combi_espP_saison_CS = paste0("4", plante_sc,"---", saison, "---", paysage_local),
+      combi_espP_saison = paste0("5", plante_sc,"---", saison),
+      combi_espP = paste0("6", plante_sc),
+      
+      combi_noref = "13noref"
+      
+    )
+  
+  return(df_merge)
+  
+} 
+# juste pour afficher ce que sort la fonction
+dt_combi_temp = func_combi_criteres_ref(dt_protocole_oso = dt_protoc_oso_VA)
+
+DT::datatable(head(dt_combi_temp %>% select(session_id, starts_with("combi"))))
+
+```
+
+### Calcul de la taille des referentiels potentiels
+
+Maintenant que l'on a l'information de tous les referentiels qui sont lies à toutes les sessions, on calcule la taille de ces referentiels, i.e. le nombre de sessions qui les composent. On associe aussi à chacun de ces referentiels leur score de priorite.
+
+```{r taille des ref}
+# Les "referentiels lies" sont les referentiels desquels la session fait partie, sans signifier que ces referentiels sont ceux auxquelles les valeurs des indicateurs produits avec les donnees de cette session sont comparees : le referentiel choisi != les referentiels lies.
+# Les donnees de la sessions locales sont comparee à un seul referentiel, mais peuvent servir à construire d'autres referentiels.
+
+#' @param df_merge_ref 
+#'
+#' @returns df_bind_ref 
+
+func_calcul_taille_ref = function(df_merge_ref) {
+
+
+#  GenrePlante * SAISON * COUV SOL * MGP --> nombre de sessions par referentiels pour les referentiels les plus fins
+df_ref_genreP_saison_CS_MGP = df_merge_ref %>%
+  group_by(combi_genreP_saison_CS_MGP) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre_saison_CS_mgp") %>%
+  rename(ref_lies = combi_genreP_saison_CS_MGP) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+  
+  
+# GenrePlante * SAISON * COUV SOL * GRECO --> nombre de sessions par referentiels pour les referentiels les plus fins
+df_ref_genreP_saison_CS_greco = df_merge_ref %>%
+  group_by(combi_genreP_saison_CS_greco) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre_saison_CS_greco") %>%
+  rename(ref_lies = combi_genreP_saison_CS_greco) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+#  GenrePlante * SAISON * COUV SOL * BIOGEOREGIONS
+df_ref_genreP_saison_CS_biogeo = df_merge_ref %>%
+  group_by(combi_genreP_saison_CS_biogeo) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre_saison_CS_biogeo") %>%
+  rename(ref_lies = combi_genreP_saison_CS_biogeo) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# GenrePlante * SAISON * COUV SOL 
+df_ref_genreP_saison_CS = df_merge_ref %>%
+  group_by(combi_genreP_saison_CS) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre_saison_CS") %>%
+  rename(ref_lies = combi_genreP_saison_CS) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+#  GenrePlante  * SAISON
+df_ref_genreP_saison = df_merge_ref %>%
+  group_by(combi_genreP_saison) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre_saison") %>%
+  rename(ref_lies = combi_genreP_saison) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+#  GenrePlante * SAISON
+df_ref_genreP = df_merge_ref %>%
+  group_by(combi_genreP) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "genre") %>%
+  rename(ref_lies = combi_genreP) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# espPlante * SAISON * COUV SOL * MGP --> nombre de sessions par referentiels pour les referentiels les plus fins
+df_ref_espP_saison_CS_MGP = df_merge_ref %>%
+  group_by(combi_espP_saison_CS_MGP) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp_saison_CS_mgp") %>%
+  rename(ref_lies = combi_espP_saison_CS_MGP) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# espPlante * SAISON * COUV SOL * GRECO --> nombre de sessions par referentiels pour les referentiels les plus fins
+df_ref_espP_saison_CS_greco = df_merge_ref %>%
+  group_by(combi_espP_saison_CS_greco) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp_saison_CS_greco") %>%
+  rename(ref_lies = combi_espP_saison_CS_greco) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# espPlante * SAISON * COUV SOL * BIOGEOREGIONS
+df_ref_espP_saison_CS_biogeo = df_merge_ref %>%
+  group_by(combi_espP_saison_CS_biogeo) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp_saison_CS_biogeo") %>%
+  rename(ref_lies = combi_espP_saison_CS_biogeo) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+#espPlante * SAISON * COUV SOL 
+df_ref_espP_saison_CS = df_merge_ref %>%
+  group_by(combi_espP_saison_CS) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp_saison_CS") %>%
+  rename(ref_lies = combi_espP_saison_CS) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# espPlante * SAISON
+df_ref_espP_saison = df_merge_ref %>%
+  group_by(combi_espP_saison) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp_saison") %>%
+  rename(ref_lies = combi_espP_saison) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+#  espPlante * SAISON
+df_ref_espP = df_merge_ref %>%
+  group_by(combi_espP) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "esp") %>%
+  rename(ref_lies = combi_espP) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+# no ref
+df_ref_noref = df_merge_ref %>%
+  group_by(combi_noref) %>%
+  mutate(n = n_distinct(session_id)) %>%
+  ungroup() %>%
+  mutate(combi = "noref") %>%
+  rename(ref_lies = combi_noref) %>%
+  select(session_id, ref_lies, n, combi) %>%
+  unique()
+
+
+
+
+# 2_ associations des differents referentiels possibles à chaque session ainsi que la taille totale du referentiel, sa finesse et 
+df_bind_ref = df_ref_genreP_saison_CS_MGP %>%
+  bind_rows(df_ref_genreP_saison_CS_greco) %>%
+  bind_rows(df_ref_genreP_saison_CS_biogeo) %>%
+  bind_rows(df_ref_genreP_saison_CS) %>%
+  bind_rows(df_ref_genreP_saison) %>%
+  bind_rows(df_ref_genreP) %>%
+  # taille du referentiel avec les especes
+  bind_rows(df_ref_espP_saison_CS_MGP) %>%
+  bind_rows(df_ref_espP_saison_CS_greco) %>%
+  bind_rows(df_ref_espP_saison_CS_biogeo) %>%
+  bind_rows(df_ref_espP_saison_CS) %>%
+  bind_rows(df_ref_espP_saison) %>%
+  bind_rows(df_ref_espP) %>%
+  # cas ou le rang taxo est le règne = plantae
+  bind_rows(df_ref_noref) %>%
+  
+  
+  # on recupere la finesse du referentiel 
+  mutate(finesse = as.numeric(str_extract(ref_lies, "\\d+")), 
+         ref_lies = str_remove(ref_lies, "\\d+"))
+  
+  return(df_bind_ref)
+}
+
+# juste pour afficher ce que sort la fonction
+dt_taille_score_ref = func_calcul_taille_ref(dt_combi_temp)
+
+DT::datatable(dt_taille_score_ref %>% arrange(session_id) %>% slice_head(n = 33))
+```
+
+### Construction de la table de reference pour les sessions locales
+
+On cherche à selectionner un referentiel par session locale parmi tous les referentiels qui leur sont lies. La selection des referentiels se base sur 3 critères :
+
+-   il faut que le poids des sessions locales rattachees à ce referentiel n'excède pas 20 % (nb de sessions locales rattachees à ce ref / nb de sessions constituant le referentiel \< 0.5)
+
+-   La taille du referentiel doit être superieure ou egale à 50 sessions
+
+-   Tenant compte des deux critères precedent, le score de finesse du referentiel doit être minimal.
+
+Ainsi, pour un site avec plusieurs sessions, on se retrouve potentiellement avec plusieurs referentiels.
+
+Le tableau montre les sessions realisees sur le site, les referentiels auxquelles elles sont comparees et il reste les colonnes des 3 critères de decision (n = le nombre de sessions constituant le referentiel, finesse = score de finesse du referentiel et poids = le poids des donnees locales rattachees au referentiel dans le referentiel considere).
+
+***Exemple avec les donnees de VM***
+
+```{r choix des referentiels pour les sessions locales}
+
+# Fonction qui fait tourner les deux fonctions precedentes et permet de produire de df_ref final pour les sessions considerees. Cette fonction permet de selectionner parmi les ref_lies les referentiels qui remplissent les critères de selection : poids des donnees locales n'excèdant pas 50% des donnees du referentiel, au moins 30 sessions pour former un referentiel, finesse du referentiel la plus faible possible après avoir tenu compte des deux critères precedents.
+
+func_calcul_ref_choisis = function(dt_protocole_oso, dt_protocole_oso_nnvalide, dt_spipoll_site) {
+  
+    # creation des referentiels en combinant les criteres
+  df_merge_ref = func_combi_criteres_ref(dt_protocole_oso)
+  
+  # calcul des tailles des referentiels
+  df_bind_ref = func_calcul_taille_ref(df_merge_ref)
+  
+# merge avec flore et regions pour pouvoir creer les differentes combinaisons de referentiel possible pour ces sessions
+# ce df permet de prendre en compte une session locale même si elle est non valide = ne contient qucune observation valide, et de lui associer un referentiel
+df_merge_nnvalid = df_merge_ref %>%
+  pivot_longer(cols = starts_with("combi"),
+               values_to = "ref_lies") %>%
+  rename( combi = name) %>%
+  select(session_id, ref_lies) %>%
+  unique() %>%
+    # on recupere la finesse du referentiel 
+  mutate(finesse = as.numeric(str_extract(ref_lies, "\\d+")), 
+         ref_lies = str_remove(ref_lies, "\\d+")) %>%
+  
+  # on recupere l'info de la taille des referentiels pour ensuite faire un bind de ce df avec le df contenant les sessions de reference
+  left_join(df_bind_ref %>% select(-session_id) %>% unique()) %>%
+  bind_rows(df_bind_ref)
+  
+
+# on recupère les sessions du site qui nous interessent
+sessions_du_site = dt_spipoll_site %>%
+  pull(session_id) %>% unique()
+
+# calcul des referentiel choisis
+ref_selection_site = df_merge_nnvalid %>%
+  filter(session_id %in% sessions_du_site) %>%
+  group_by(ref_lies) %>%
+  mutate(poids = n_distinct(session_id )/ n) %>%
+  ungroup() %>%
+  group_by(session_id) %>%
+  filter(n > 49) %>%
+  filter(poids < 0.2) %>%
+  filter(finesse == min(finesse)) %>%
+  ungroup() %>% 
+  unique() %>%
+  rename(ref_choisi = ref_lies)
+
+return(ref_selection_site)
+
+}
+
+# juste pour afficher ce que sort la fonction
+df_VM_show = func_calcul_ref_choisis(dt_protocole_oso = dt_protoc_oso_VM_valide, dt_protocole_oso_nnvalide = dt_protoc_oso_VM, dt_spipoll_site = df_temp_VM)
+
+
+DT::datatable(df_VM_show)
+
+```
+
+### df_ref_VA & df_ref_VM
+
+Une fois que les referentiels ont ete choisi pour les sessions locales, on peut construire la table qui regroupe toutes les sessions qui les constituent à partir notamment de la table 'dt_taille_score_ref' en allant chercher les referentiels qui nous interessent dans la colonne 'ref_lies'.
+
+***Exemple avec les donnees de reference de VM***
+
+```{r construction du df contenant les sessions liees aux  referentiels choisis}
+func_df_ref_final = function(dt_protocole_oso, dt_protocole_oso_nnvalide, dt_spipoll_site){
+  
+  # creation des referentiels en combinant les criteres
+  df_merge_ref = func_combi_criteres_ref(dt_protocole_oso)
+  
+  # calcul des tailles des referentiels
+  df_bind_ref = func_calcul_taille_ref(df_merge_ref)
+  
+  df_ref_choisi = func_calcul_ref_choisis(dt_protocole_oso, dt_protocole_oso_nnvalide, dt_spipoll_site)
+  
+  df_ref_local = df_bind_ref %>%
+    filter(ref_lies %in% df_ref_choisi$ref_choisi)  %>%
+    left_join(dt_ref_national)
+  
+
+return(df_ref_local)
+
+}
+
+
+```
+
+```{r df de ref pour les sites}
+
+df_ref_VA = func_df_ref_final(dt_protocole_oso = dt_protoc_oso_VA_valide, dt_protocole_oso_nnvalide = dt_protoc_oso_VA, dt_spipoll_site = df_temp_VA) 
+
+
+df_ref_VM = func_df_ref_final(dt_protocole_oso = dt_protoc_oso_VM_valide, dt_protocole_oso_nnvalide = dt_protoc_oso_VM, dt_spipoll_site = df_temp_VM) 
+
+
+DT::datatable(df_ref_VM %>% slice_head(n = 20))
+```
+
+### df_VA & df_VM : association des sessions locales aux referentiels choisis
+
+Tables regroupant les informations sur les sessions locales et qui a en plus l'information du referentiel choisi pour ces sessions.
+
+\
+***Exemple avec les donnees locales de VM***
+
+```{r}
+df_VA = func_calcul_ref_choisis(dt_protocole_oso = dt_protoc_oso_VA_valide, dt_protocole_oso_nnvalide = dt_protoc_oso_VA, dt_spipoll_site = df_temp_VA) %>% 
+  left_join(df_temp_VA)
+
+df_VM = func_calcul_ref_choisis(dt_protocole_oso = dt_protoc_oso_VM_valide, dt_protocole_oso_nnvalide = dt_protoc_oso_VM, dt_spipoll_site = df_temp_VM) %>% 
+  left_join(df_temp_VM)
+
+DT::datatable(df_VM)
+```
+
+# INDICATEURS
+
+## frequence d'espèces - regroupement taxonomique
+
+Ces frequences correspondent au pourcentage de sessions pour lequel les taxons apparaissent. On pourrait aussi dire qu'il s'agit de la probabilite d'observer le taxon en realisant une session spipoll.
+
+### histogramme
+
+Frequence d'observation de l'espèce : part de sessions pour lesquelles le taxon est observe = chance de voir le taxon à une echelle spatiale consideree.
+
+```{r}
+#| column: screen-inset-shaded
+#| layout-nrow: 1
+
+
+func_plot_freq = function(df_local_ou_ref, rang_taxo) {
+  
+  if (length(df_local_ou_ref$taxon) > 0) {
+  
+  # abondances totales : nb d'observations total pour les plantes et insectes
+    nb_obs_tot_insecte = nrow(df_local_ou_ref %>%  filter(!is.na(insecte_ordre)))
+    nb_obs_tot_plante = nrow(df_local_ou_ref %>%  filter(plante_inconnue != 1))
+    
+    df_freq = df_local_ou_ref %>%
+      filter(!is.na(!!sym(rang_taxo)))%>%
+      group_by(!!sym(rang_taxo)) %>%
+      summarize(nb_occu = n()) %>%
+      ungroup() %>%
+      mutate(freq = round(100*nb_occu / sum(nb_occu), 1)) %>%
+      arrange(desc(freq)) %>%
+      mutate(echelle = "local")# %>%
+      # slice_head(n = 20)
+    
+   print(DT::datatable(df_freq))
+    
+    plot = ggplot(df_freq, aes(x = reorder(!!sym(rang_taxo), freq), y = freq, fill = !!sym(rang_taxo))) +
+      geom_bar(stat = "identity") + 
+      coord_flip() + 
+      theme_minimal() +
+      theme(legend.position = "none") +
+      labs(x = "taxons", y = "frequence d'observation (%)")
+    
+    
+    return(plot)
+
+  } else {
+     print("pas de donnee")
+  }
+  
+}
+
+# plot = 
+  func_plot_freq(df_local_ou_ref = df_VA, rang_taxo = "ordre_simple")
+
+  func_plot_freq(df_local_ou_ref = df_VM, rang_taxo = "taxon")
+
+
+```
+
+### donut
+
+```{r donut freq d observation}
+#| column: screen-inset-shaded
+#| layout-nrow: 1
+
+#'
+#' @param df_compo_site df local considere
+#' @param pourc colonne pourcentage considere : "pourc_taxon" ou "pourc_regroup"
+#' @param p protocole considere
+#' @param category colonne taxonomique consideree : "taxon" ou "Regroupement2b"
+#'
+#' @returns plot donut representant la repartition des taxons
+
+# df_compo_site, pourc = "pourc_taxon", p = "Aspifaune", category = "taxon"
+
+func_donut_compo_commu = function(df_local_ou_ref, rang_taxo) {
+
+      
+   
+  if (length(df_local_ou_ref$taxon) > 0) {
+  
+  # abondances totales : nb d'observations total pour les plantes et insectes
+    nb_obs_tot_insecte = nrow(df_local_ou_ref %>%  filter(!is.na(insecte_ordre)))
+    nb_obs_tot_plante = nrow(df_local_ou_ref %>%  filter(plante_inconnue != 1))
+    nb_session = n_distinct(df_local_ou_ref$session_id)
+    
+    df_freq = df_local_ou_ref %>%
+      filter(!is.na(!!sym(rang_taxo)))%>%
+      group_by(!!sym(rang_taxo)) %>%
+      summarize(nb_occu = n()) %>%
+      ungroup() %>%
+      mutate(freq = round(100*nb_occu / sum(nb_occu), 1)) %>%
+      arrange(desc(freq))
+      # slice_head(n = 20)
+    
+    
+    df_moins_5pourc = df_freq %>%
+      filter(freq < 5) %>%
+      mutate(new_freq = sum(freq), new_rang_taxo = "Autres", nb_occu = sum(nb_occu))%>%
+      select(-freq, -!!sym(rang_taxo)) %>%
+      rename( freq = new_freq, !!rang_taxo:= new_rang_taxo) %>%
+      unique()
+    
+    df_freq = df_freq %>%
+      filter(freq >= 5) %>%
+      bind_rows(df_moins_5pourc)
+    
+           
+  # Compute the cumulative percentages (top of each rectangle)
+  df_freq$ymax = cumsum(df_freq$freq)
+  
+  # Compute the bottom of each rectangle
+  df_freq$ymin = c(0, head(df_freq$ymax, n=-1))
+  
+  # Compute label position
+  df_freq$labelPosition <- (df_freq$ymax + df_freq$ymin) / 2
+  
+  # Compute a good label
+  df_freq = df_freq %>% 
+  mutate(label = paste0(!!sym(rang_taxo), "\n", freq, " % des sessions"))
+  
+  
+  print(DT::datatable(df_freq))
+  
+  # Make the plot
+  plot = 
+    ggplot(df_freq, aes(ymax=ymax, ymin=ymin, xmax=4, xmin=3, fill=!!sym(rang_taxo))) +
+  geom_rect() +
+  geom_label( x=4, aes(y=labelPosition, label=label), size=3) +
+  coord_polar(theta="y") +
+  xlim(c(2, 4)) +
+  theme_void() +
+  theme(legend.position = "none") +
+  labs(title = paste0(nb_session, " sessions realisees"))
+  
+    return(plot)
+  
+  }
+  else {
+    plot = paste0("Il n'y a pas de sessions à l'echelle spatiale consideree.")
+  }
+  
+
+}
+
+
+# donut_VA_aspifaune_regroup = 
+  func_donut_compo_commu(df_local_ou_ref = df_VA, rang_taxo = "ordre_simple")
+  
+# donut_VM_aspifaune_regroup = 
+   func_donut_compo_commu(df_local_ou_ref = df_VM, rang_taxo = "ordre_simple")
+
+
+
+```
+
+## richesse moyenne en espèces
+
+### boxplot
+
+```{r}
+
+
+
+
+func_boxplot_richesse_median = function(df_local, df_ref){
+
+df_riches_moy_local= df_local %>%
+  group_by(session_id) %>%
+  mutate(richesse = case_when(is.na(observation_id) ~ 0,
+                              TRUE ~ n_distinct(taxon))) %>%
+  ungroup() %>%
+  group_by(ref_choisi) %>%
+  reframe(richesse_ref = n_distinct(taxon),
+          nb_session = n_distinct(session_id),
+         riches_median = median(richesse)) %>%
+  ungroup() %>%
+  mutate(richesse_moy = richesse_ref / nb_session , nb_session_tot = sum(nb_session)) %>%
+  mutate(echelle = "local")
+
+
+df_riches_moy_ref = df_ref %>%
+  group_by(ref_lies) %>%
+  reframe(riches_median = median(richesse),
+          richesse_ref = n_distinct(taxon),
+          nb_session = n_distinct(session_id),
+         ) %>%
+  ungroup() %>%
+  mutate(richesse_moy = richesse_ref / nb_session ,
+         nb_session_tot = sum(nb_session)) %>%
+  rename(ref_choisi = ref_lies) %>%
+  mutate(echelle = "ref")
+
+
+bind = df_riches_moy_ref %>%
+  bind_rows(df_riches_moy_local)
+
+
+print(DT::datatable(bind))
+
+# plot_riches_moy =
+  ggplot(bind, aes(x = echelle, y = riches_median, fill = echelle)) +
+  geom_boxplot() +
+  geom_jitter() +
+  # annotate("text",
+  #          label = paste0("nombre de referentiels differents sur le site : ", n_distinct(dt_richesse_site$ref_choisi)),
+  #          x = 1,
+  #          y = 0.5) +
+  theme_minimal() +
+  labs(title = paste0("Nombre de sessions locales : ", unique(df_riches_moy_local$nb_session_tot),
+       "\n Nombre de sessions referentiel : ", unique(df_riches_moy_ref$nb_session_tot)),
+       y = "Richesse mediane en insectes par plante")
+
+
+
+}
+
+
+# plot_riches_median_VM =
+  func_boxplot_richesse_median(df_local = df_VM, df_ref = df_ref_VM)
+
+  # plot_riches_median_VA =
+func_boxplot_richesse_median(df_local = df_VA, df_ref = df_ref_VA)
+
+  
+  
+```
+
+local et referentiel sur la même figure
+
+```{r}
+
+
+func_parralel_median = function(df_local, df_ref) {
+  df_riches_stat_local= df_local %>%
+  group_by(session_id) %>%
+  mutate(richesse = n_distinct(taxon)) %>%
+  ungroup() %>%
+  group_by(ref_choisi) %>%
+  reframe(richesse_ref = n_distinct(taxon),
+          nb_session = n_distinct(session_id),
+         riches_median = median(richesse)) %>%
+  ungroup() %>%
+  mutate(richesse_moy = richesse_ref / nb_session , nb_session_tot = sum(nb_session)) %>%
+  mutate(echelle = "local")
+
+
+df_riches_stat_ref = df_ref %>%
+  group_by(ref_lies) %>%
+  reframe(riches_median = median(richesse),
+          richesse_ref = n_distinct(taxon),
+          nb_session = n_distinct(session_id),
+         ) %>%
+  ungroup() %>%
+  mutate(richesse_moy = richesse_ref / nb_session ,
+         nb_session_tot = sum(nb_session)) %>%
+  rename(ref_choisi = ref_lies) %>%
+  mutate(echelle = "ref")
+
+
+
+bind = df_riches_stat_ref %>%
+  bind_rows(df_riches_stat_local)
+
+
+bind_long = bind %>%
+  select(-nb_session, -richesse_ref, - richesse_moy, -nb_session_tot) %>%
+  pivot_wider(names_from = echelle, values_from = riches_median) %>%
+  mutate(jugement = case_when(local > ref ~ "positif",
+                              TRUE ~ "negatif"))
+
+
+print(DT::datatable(bind_long))
+# Plot
+# plot_parralel_coord =
+plot_parralel = ggparcoord(bind_long,
+    columns = 2:3, groupColumn = 4,
+    scale = "Globalminmax",
+    showPoints = TRUE,
+
+    ) +
+    theme_minimal() +
+  labs(y = "Richesse mediane en insectes par plante")
+
+
+  return(plot_parralel)
+
+}
+
+func_parralel_median(df_local = df_VM, df_ref = df_ref_VM)
+
+```
+
+**Score de richesse**
+
+Calcul de la richesse par session locale et dans le referentiel. On cherche ensuite à savoir comment se placent les sessions locales groupees par referentiel, par rapports au sessions de reference (quelle part de sessions a une richesse moins elevee).
+
+La colonne "norm" correspond au pourcentage de sessions du referentiel qui ont des valeurs de richesse inferieures à celles de la valeur de richesse mediane des sessions du site.Les valeurs medianes de richesse locales sont groupees et comparees par referentiel.
+
+```{r}
+
+
+fun_richesse_gradient = function(dt_ref, dt_site) {
+  ## LOCAL###
+  
+  # calcul de la richesse locale
+  temp_local = dt_site %>%
+    group_by(session_id, ref_choisi) %>%
+    reframe(richesse = n_distinct(taxon)) %>%
+    ungroup()
+  
+  # on recupère les sessions vides
+  df_local_sans_obs = dt_site %>%
+    filter(is.na(observation_id)) %>%
+    mutate(richesse = 0) %>% select(session_id, richesse, ref_choisi) %>%
+    unique()
+  
+  # jointure des sessions vides et des sessions valides
+  dt_rich_local = rbind(df_local_sans_obs, temp_local) %>%
+    # calcul de la moyenne ou mediane de la richesse des sessions locales en les groupant par referentiel
+    group_by(ref_choisi) %>%
+    reframe(median_richesse = median(richesse)) %>%
+    ungroup()
+  
+  
+  ## REFERENTIEL###
+  
+  # calcul de la richesse des sessions dans le referentiel
+  temp_ref = dt_ref %>%
+    group_by(session_id, ref_lies) %>%
+    reframe(richesse = n_distinct(taxon)) %>%
+    ungroup()
+  
+  # on recupère les sessions vides
+  df_ref_sans_obs = dt_ref %>%
+    filter(is.na(observation_id)) %>%
+    mutate(richesse = 0) %>% select(session_id, richesse, ref_lies) %>%
+    unique()
+  
+  # jointure des sessions vides et des sessions valides
+  dt_rich_ref = rbind(df_ref_sans_obs, temp_ref)
+  
+  # normalisation des sessions des referentiels
+  dt_norm = dt_rich_ref %>%
+    rename(ref_choisi = ref_lies) %>%
+    group_by(ref_choisi) %>%
+    arrange(richesse) %>%
+    # numerotation des sessions
+    mutate(num = order(richesse) - 1, # -1 pour partir de 0
+           # normaliser entre 0 et 100
+           norm = 100 * num / max(num)) %>%
+    ungroup() %>%
+    # gestion des sessions ayant la même richesse --> le même pourcentage
+    group_by(ref_choisi, richesse) %>%
+    mutate(norm = max(norm)) %>%
+    ungroup()
+  
+  
+  # df final avec la position des sessions locales par rapport aux sessions des referentiels
+  # je positionne les medianes sur l'echelle de 0 à 100 de la richesse des sessions pour chaque protocole
+  temp = dt_norm %>%
+    left_join(dt_rich_local) %>%
+    filter(richesse <= median_richesse) %>%
+    group_by(ref_choisi) %>%
+    filter(norm == max(norm)) %>%
+    ungroup() %>%
+    select(ref_choisi, median_richesse, norm, richesse) %>%
+    unique()
+  
+  return(temp)
+  
+}
+
+richesse_VM = fun_richesse_gradient(dt_site = df_VM, dt_ref =  df_ref_VM)
+richesse_VA = fun_richesse_gradient(dt_site = df_VA, dt_ref =  df_ref_VA)
+
+DT::datatable(richesse_VM)
+
+```
+
+**graphe**
+
+```{r  graphe richesse}
+#| column: screen-inset-shaded
+#| layout-nrow: 1
+
+fun_graphe_richesse_gradient = function(dt_nb_tax_ref, dt_nb_tax_local, site) {
+  
+  temp = fun_richesse_gradient(dt_ref = dt_nb_tax_ref, dt_site = dt_nb_tax_local)
+  
+  
+  # GRAPHE
+  #tracer une ligne de 0 à 100 qui change de couleur (gradient orange vert)
+  # creation du degrade
+  n_steps <- 100  # finesse du degrade
+  
+  temp_grad <- temp |>
+    rowwise() |> # travaille ligne par ligne
+    mutate(y_seq = list(seq(0, 100, length.out = n_steps))) |>
+    unnest(y_seq) |>
+    mutate(yend = lead(y_seq), value = y_seq / max(temp$norm)) |>
+    filter(!is.na(yend))
+  
+  
+  # placer la mediane et l'ecart type sur un graphe pour les sessions locales
+   plot = 
+    ggplot(temp_grad) +
+    geom_segment(aes(
+      x = "referentiels",
+      xend = "referentiels",
+      y = y_seq,
+      yend = yend,
+      color = value
+    ),
+            size = 4,
+      guide = "none") +
+      scale_color_gradient(low = "red", high = "green", guide = "none") +
+    geom_point(data = temp, aes(x = "referentiels", y = norm,  fill = ref_choisi), shape = 21, size = 4) +
+    scale_fill_brewer(palette = "Set2") +
+    # geom_text(data = temp_grad, aes(
+    #   x = ref_choisi,
+    #   y = 110#,
+      # label = paste0("n = ", nb_session, " sessions \n dans le referentiel")
+    # )) +
+    labs(y = "pourcentage de sessions du referentiel", title = paste0("Richesse mediane obtenue sur le site ", site), x = "") +
+    theme_minimal() #+
+    # theme(legend.position = "none") 
+  
+  return(plot)
+  
+}
+
+fun_graphe_richesse_gradient(dt_nb_tax_ref = df_ref_VM, dt_nb_tax_local = df_VM, site = "VM")
+fun_graphe_richesse_gradient(dt_nb_tax_ref = df_ref_VA, dt_nb_tax_local = df_VA, site = "VA")
+
+
+```
+
+
+
+
+### ecart la richesse mediane
+
+## indice d'originalite de la communaute
+
+### indice d'originalite par couple
+
+**Formation des couples plante-insecte**
+
+```{r calcul couple}
+# constitution des couples
+dt_couple = dt_ref_national %>%
+  select(session_id, plante_sc, taxon, insecte_sc, observation_id) %>%
+  
+  # jointure table flore pour remplacer les plantes inconnues
+  left_join(df_spipoll_flore) %>%
+  mutate(plante_sc = case_when(plante_sc == "Plante inconnue" ~ genus,
+                               TRUE ~ plante_sc),
+         plante_sc = case_when(is.na(plante_sc) & !is.na(genus) ~ genus,
+                               TRUE ~ plante_sc)
+         ) %>%
+  # J'enlève les plantes totalement inconnue
+  filter(!(is.na(plante_sc) & is.na(genus) & is.na(FAMILLE))) %>%
+  
+  mutate(couple = paste0(taxon, "_", plante_sc)) %>%
+  
+  #gestion des sessions vides
+  mutate(couple = case_when(is.na(observation_id) ~ paste0("no_insect_", plante_sc),
+                            TRUE ~ couple))
+```
+
+**Calcul des frequences d'observation des couples par plante**
+
+```{r calcul freq couple}
+
+dt_freq_couple =  dt_couple %>%
+  group_by(couple) %>%
+  mutate(nb_couple = n_distinct(session_id)) %>%
+  ungroup() %>% 
+  group_by(plante_sc) %>%
+  mutate(freq_couple = 100 * nb_couple / n_distinct(session_id)) %>%
+  ungroup() %>%
+  # group_by(session_id) %>%
+  # calcul de l'indice d'originalite de la commu pour chaque session
+  # mutate(indice_originalite = mean(freq_couple)) %>%
+  # ungroup() %>% 
+  # standardiser à 1
+  # mutate(indice_originalite_norme = indice_originalite / max(indice_originalite)) %>%
+  select( couple, freq_couple ) %>% #, indice_originalite_norme, indice_originalite) %>%
+  unique()
+
+```
+
+**Calcul de l'indice d'originalite des sessions**
+
+```{r calcul indice originalite par session de BD spipoll}
+# on recupere le jeu de donnees total pour y associer les indices d'originalite
+# j'essaye de recuperer au maximum le sobservations, mais je retire les observations avec des insectes inconnus ou des plantes inconnues
+
+dt_originalite_tot = dt_couple %>%
+  left_join(dt_freq_couple) %>%
+  group_by(session_id) %>%
+  # calcul de l'indice d'originalite de la commu pour chaque session
+  mutate(indice_originalite = 100 - mean(freq_couple))  %>% # pour avoir valeur qui augmente lorsque la communaute est très originale
+  ungroup() %>%
+  filter(!is.na(indice_originalite)) %>% 
+  select(session_id, indice_originalite) %>%
+  unique()
+
+```
+
+**Positionnement de l'originalite du site par rapports aux referentiels auxquels sont liees les sessions du site :** La colonne "norm" correspond au pourcentage de sessions du referentiel qui ont des valeurs d'originalite inferieures à celles de la valeur d'originalite mediane des sessions du site. Les valeurs medianes d'originalite locales sont groupees et comparees par referentiel. Dans cette fonction, on cherche à positionner la valeur mediane d'originalite du site, par referentiel, par rapport aux autres sessions des referentiels representes sur le site. On cherche à obtenir un pourcentage qui nous dit : pour la mediane d'originalite du referentiel X calculee à partir des sessions locales, Y % des sessions du referentiels ont des indices d'originalite inferieurs.
+
+```{r calcul originalite}
+fun_originalite_grad = function(dt_site, dt_ref){
+  
+  
+  # calcul indice originalite median par referentiel des sessions locales
+  # calcul de l'indice d'originalite par sessions locales regroupees par referentiel
+  dt_originalite_site = dt_site %>%
+    left_join(dt_originalite_tot) %>%
+    select(indice_originalite, ref_choisi) %>%
+    filter(!is.na(indice_originalite)) %>%
+    # pour prevoir s'il y a X sessions dans le même referentiel localement
+    group_by(ref_choisi) %>%
+    reframe(median_originalite_local =  median(indice_originalite)) %>%
+    ungroup() %>%
+    unique() 
+
+
+
+  # recuperation des sessions des referentiels lies aux sessions locales
+  # ordination des indices d'originalites et sessions. Calcul des pourcentages correspondant aux rangs des sessions, i.e. le pourcentage de sessions qui est inferieur à ce rang là
+  dt_originalite_ref = dt_ref %>%
+    left_join(dt_originalite_tot) %>%
+    filter(!is.na(indice_originalite)) %>%
+    select(session_id, indice_originalite, ref_lies) %>%
+    unique() %>%
+    rename(ref_choisi = ref_lies) 
+  
+  
+  # recuperation des positions des medianes en pourcentage de sessions : pourcentage de sessions du referentiel qui ont un indice d'originalite inferieur à celui de la communaute observee sur le site
+  dt_ori_ref_rang = dt_originalite_ref %>%
+    group_by(ref_choisi) %>%
+    arrange(indice_originalite) %>%
+    # numerotation des sessions
+    mutate(num = order(indice_originalite) - 1,
+           # -1 pour partir de 0
+           # normaliser entre 0 et 100
+           norm = 100 * num / max(num)) %>%
+    ungroup() %>%
+    # gestion des sessions ayant la même originalite --> le même pourcentage
+    group_by(ref_choisi, indice_originalite) %>%
+    mutate(norm = max(norm)) %>%
+    ungroup()
+  
+  
+  # je positionne les medianes sur l'echelle de 0 à 100 de l'originalite des sessions pour chaque protocole
+  temp = dt_ori_ref_rang %>%
+    left_join(dt_originalite_site) %>%
+    filter(indice_originalite <= median_originalite_local) %>%
+    group_by(ref_choisi) %>%
+    filter(norm == max(norm)) %>%
+    ungroup() %>%
+    select(ref_choisi,
+           median_originalite_local,
+           norm,
+           indice_originalite) %>%
+    unique()
+  
+  
+  return(temp)
+  
+  
+}
+
+dt_originalite_VM = fun_originalite_grad(dt_site = df_VM, dt_ref = df_ref_VM)
+dt_originalite_VA = fun_originalite_grad(dt_site = df_VA, dt_ref = df_ref_VA)
+
+
+DT::datatable(dt_originalite_VM)
+```
+
+**Graphe**
+
+Une fois que toutes les valeurs d'originalite sont echelonnees entre 0 et 100, on affiche sur une même jauge les points des medianes pour les differents referentiels locaux --\> 1 representation mais plusieurs points, representant (si on simplifie) les differentes plantes observees sur le site.
+
+```{r representation graphique originalite}
+#| column: screen-inset-shaded
+#| layout-nrow: 1
+
+
+fun_graphe_originalite_gradient = function(dt_originalite, site) {
+  
+
+  # GRAPHE
+  #tracer une ligne de 0 à 100 qui change de couleur (gradient orange vert)
+  # creation du degrade
+  n_steps <- 100  # finesse du degrade
+  
+  temp_grad <- dt_originalite |>
+    rowwise() |> # travaille ligne par ligne
+    mutate(y_seq = list(seq(0, 100, length.out = n_steps))) |>
+    unnest(y_seq) |>
+    mutate(yend = lead(y_seq), value = y_seq / max(dt_originalite$norm)) |>
+    filter(!is.na(yend))
+  
+  
+  # placer la mediane et l'ecart type sur un graphe pour les sessions locales
+   plot = 
+    ggplot(temp_grad) +
+    geom_segment(aes(
+      x = "referentiels",
+      xend = "referentiels",
+      y = y_seq,
+      yend = yend,
+      color = value
+    ),
+            size = 4,
+      guide = "none") +
+      scale_color_gradient(low = "red", high = "green", guide = "none") +
+    geom_point(data = dt_originalite, aes(x = "referentiels", y = norm,  fill = ref_choisi), shape = 21, size = 4) +
+    scale_fill_brewer(palette = "Set2") +
+    # geom_text(data = temp_grad, aes(
+    #   x = ref_choisi,
+    #   y = 110#,
+      # label = paste0("n = ", nb_session, " sessions \n dans le referentiel")
+    # )) +
+    labs(y = "pourcentage de sessions du referentiel", title = paste0("Originalite(s) mediane(s) obtenue(s) sur le site ", site), x = "") +
+    theme_minimal() #+
+    # theme(legend.position = "none") 
+  
+  return(plot)
+  
+}
+
+fun_graphe_originalite_gradient(dt_originalite = dt_originalite_VM, site = "VM")
+fun_graphe_originalite_gradient(dt_originalite = dt_originalite_VA, site = "VA")
+
+```
+
+
+### Agregation des medianes en une valeur
+
+Pour le diagramme radar, on cherche à avoir une valeur d'originalité par site
+
+```{r}
+#| column: screen-inset-shaded
+#| layout-nrow: 1
+
+
+#'
+#' @param df_site df contenant les sessions locales et les référentiels auxquelles elles sont liées, ainsi que les infos sur les plantes et insects observés
+#' @param df_ref df contenant les mêmes infos mais pour toutes les sessions constitutives de des référentiels liées aux sessions locales
+#'
+#' @returns un df donnant une moyenne du des rangs (calculés sous forme de pourcentage) des plantes observées sur les site dans les référentiels auxquels elles sont liées = UNE MOYENNE PAR SITE
+#' 
+
+fun_originalite_agrege = function(df_site , df_ref) {
+  
+  # mediane de l'originalite des sessions locales calculees par referentiel
+  dt_originalite_par_ref = fun_originalite_grad(dt_site = df_site, dt_ref = df_ref)
+  
+  # calcul de la moyenne des rangs medians d'originalite par referentiel local = UNE MOYENNE PAR SITE
+  dt_originalite_site = dt_originalite_par_ref %>%
+    mutate(originalite_site = mean(norm), ref_choisi = "site") %>% # j'utilise ces noms pour pouvoir faire des graphes avec la fonction precedente
+    select(ref_choisi, originalite_site) %>%
+    rename(norm = originalite_site) %>%
+    unique()
+  
+  return(dt_originalite_site)
+  
+}
+
+
+originalite_VM = fun_originalite_agrege(df_site = df_VM, df_ref = df_ref_VM) 
+originalite_VA = fun_originalite_agrege(df_site = df_VA, df_ref = df_ref_VA) 
+
+print(originalite_VA)
+
+# graphes
+fun_graphe_originalite_gradient(dt_originalite = originalite_VM, site = "VM")
+fun_graphe_originalite_gradient(dt_originalite = originalite_VM, site = "VM")
+```
+Graphe agrégé
+
+```{r}
+
+
+
+```
+

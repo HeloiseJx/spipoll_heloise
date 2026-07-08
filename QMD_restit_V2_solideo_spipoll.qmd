@@ -1,0 +1,449 @@
+---
+title: "QMD_restit_V2_solideo_spipoll"
+author: "Héloïse Jeux - Vigie-Nature"
+format:
+  html:
+    toc: true
+    toc-location: left
+    sidebar: true
+    toc-title: "Sommaire"
+    toc-depth: 2
+    embed-resources: true
+execute:
+  echo: false
+  message : false
+  warning : false
+  error : false
+editor: visual
+---
+
+```{r}
+# IMPORT DES DONNEES ET CALCUL INDIC
+
+# si on ne veut faire tourner qu'un seul script
+# source("programs/bilans_annuels/make_bilan.R")
+
+# scripts contenus dans le script précédent
+## Load Project Packages ----
+source("programs/library.R")
+
+
+# List all R scripts in a sequential order and using the following form:
+# si pas connexion au réseau
+source(here::here("programs", "bilans_annuels", "01_data_bilans_NO_reseau.R"))
+# si connexion au réseau
+# source(here::here("programs", "bilans_annuels", "01_data_bilans.R"))
+
+# selection échelle de travail : filtre spatial sur les données
+# Utiliser oso plutôt --> pb : pas de délimitation des espaces verts --> 
+# problème pour les protocoles grand public
+# source(here::here("programs","import_CLC.R"))
+
+
+# emprise spatiale
+# si METROGRANDPARIS
+source(here::here("programs/bilans_annuels/015_filtre_spatial.R"))
+
+
+# jointure avec la base de Jean --> accès au genre des espèces + jointure TAXREF pour les familles de plantes
+# source(here::here("programs/plante_taxo.R")) # version obsolète
+source("programs/ref_special_spipoll.R") # version plus à jour
+
+# indicateurs et fonctions
+source(here::here("programs/bilans_annuels/025_indic_heloise.R"))
+
+
+```
+
+```{r}
+# si referentiel = urbain
+# source("programs/library.R")
+# source("programs/bilans_annuels/01_data_bilans.R")
+# dt_spipoll = readRDS("data/dt_spipoll_tot_2025_05_19.rds")
+
+
+# récupération des sessions locales, information sur validité ou pas.
+# source("programs/bilans_annuels/015_filtre_spatial_solideo.R")
+# --> production dt_spipoll (sessions valides, et dt_spipoll_nonvalid)
+
+# si referentiel urbain
+# source("programs/bilans_annuels/015_filtre_spatial.R")
+
+# choix du referentiel
+# pas de filtre sur la validation des taxons
+# dt_ref_nonvalid = dt_spipoll_idf
+# 
+# # taxons validés 3 fois
+# dt_ref_valid = dt_ref_nonvalid %>%
+#   filter(nb_validation == 3)
+# 
+# 
+# # on récupère les sessions vides
+# df_session_sans_obs_ref = dt_ref_nonvalid %>% 
+#   filter(is.na(observation_id))
+# 
+# 
+# dt_ref_valid = rbind(dt_ref_valid, df_session_sans_obs_local)
+
+
+# jointure avec la base de Jean --> accès au genre des espèces + jointure TAXREF pour les familles de plantes
+# source(here::here("programs", "plante_taxo.R")) 
+# source(here::here("programs", "bilans_annuels", "025_indic_heloise.R"))
+
+
+
+
+```
+
+#### *Données de Plaine Commune*
+
+#### *Référentiel Île-de-France*
+
+## Carte simplifiée des collections
+
+La taille du cercle symbolise le nombre de taxons observés pour la collection
+
+*filtre : pas de filtre*
+
+```{r carto_simple}
+carte_collections
+```
+
+# **EN BREF...**
+
+## ...la biodiversité que vous avez observée
+
+::: {.callout-tip title = "Les animaux du protocole" collapse="true"} Le protocole Spipoll concerne les espèces dites "floricoles". Cette catégorie englobe les insectes pollinisateurs, mais aussi d'autres animaux n'étant pas forcément des insectes qui fréquentent les fleurs pour se nourrir de nectar ou de pollen sans forcément transporter de pollen. Il est également possible d'observer des araignées sur ces fleurs, qui chassent les autres animaux que l'on y trouve. Par souci de simplicité, on évoquera ce cortège d'animaux par l'expression "insecte pollinisateurs" par la suite.
+
+:::
+
+-   Au total, **`r nb_observations`** *(filtre : pas de filtre)* **observations d'insectes pollinisateurs** ont été réalisées sur vos sites, réparties en **`r div_taxo_insectes`** *(filtre : pas de filtre)* **espèces d'insectes pollinisateurs**.
+
+-   Nombre de groupes de plantes observés : **`r div_taxo_plantes`** *(filtre : pas de filtre)*
+
+-   En moyenne, sur votre site, vous pouvez espérer obtenir environ **`r nb_taxon_moyen_local` espèces** (calculé à partir de `r nb_participation_tot` collections). A l'échelle du référentiel, en moyenne **`r nb_taxon_moyen_ref` taxons** sont observés par collection (calculé à partir de `r nb_participation_tot_ref` collections). *(filtre : taxons valides)*
+
+Animaux les plus observés :
+
+*(filtre : taxons valides)*
+
+```{r }
+if (length(df_freq_insecte_local) > 0) {
+  print(plot_top_freq_sp)
+} else {
+  print("pas assez de données")
+}
+
+```
+
+Top 5 des plantes les plus observés : `r df_obs_plante$plante_long_name[1:5]` *(filtre : pas de filtre)*
+
+**Les familles d'espèces de votre site :**
+
+Répartition des observations par groupe taxonomique d’espèces floricoles
+
+*(filtre : taxons validés)*
+
+```{r}
+if (length(df_freq_insecte_local) > 0) {
+  print(pourcent_taxo_tot)
+} else {
+  print("pas assez de données")
+}
+
+```
+
+Répartition des observations par familles botaniques
+
+*(filtre : taxons validés)*
+
+```{r}
+if (length(df_freq_insecte_local) > 0) {
+  print(func_plot_freq_plante())
+} else {
+  print("pas assez de données")
+}
+```
+
+**Le poids de vos données dans le référentiel :**
+
+Vos données représentent **`r poids_data_ref` % des données du référentiel**
+
+```{r}
+jauge_poids
+```
+
+## ...la participation sur votre site
+
+*(filtre : pas de filtre)*
+
+-   Nombre total de participants sur le site : **`r nb_participants_tot`**, dont **`r nb_participants_an`** ont participé depuis janvier de cette année.
+-   Nombre total de collections sur votre site : **`r nb_participation_tot` collections**
+
+Evolution de la participation et du nombre de participants sur votre site :
+
+*(filtre : pas de filtre)*
+
+```{r}
+plot_evol_participation
+```
+
+**Importance de participer plusieurs fois :**
+
+Participer plusieurs fois au protocole permet d'apprendre à mieux reconnaître les espèces et à produire des données qui permettent de décrire la complexité de l'écosystème de votre site.
+
+*(filtre : pas de filtre)*
+
+En moyenne, les participant.e.s réalisent **`r round(mean(df_stat_participant_local$nb_session))` collections** sur votre site (calculé à partir de `r nb_participation_tot_nonvalid` collections). A l'échelle du référentiel, elles et ils réalisent en moyenne **`r round(mean(df_stat_participant_ref$nb_session))` collections** (calculé à partir de `r nb_participation_tot_ref_nonvalid` collections).
+
+Participer au spipoll plusieurs fois c'est améliorer ses connaissances !
+
+*(filtre : pas de filtre)*
+
+```{r}
+plot_activite_participants
+```
+
+Fidélisation des participant-es
+
+*(filtre : pas de filtre)*
+
+```{r plot fidel participants}
+plot_fidel_participant
+```
+
+Participer au spipoll plusieurs fois c'est améliorer les connaissances sur la biodiversité du site.
+
+*(filtre : taxons validés)*
+
+```{r}
+richesse_taxo_cumul_insecte
+```
+
+Richesse taxonomique cumulée en fonction du nombre de collections réalisées :
+
+*(filtre : taxons validés)*
+
+```{r}
+ # func_richesse_cum_session(dt_spipoll_site, couleur = "steelblue", titre = "PARC TETE D OR")  + func_richesse_cum_session(dt_spipoll_aura, couleur = "green", titre = "AURA") + func_richesse_cum_session(dt_spipoll_total, couleur = "purple", titre = "NATIONAL")  # En AURA, on a un plateau à 3000 parties environ. On voit que pour le parc de la tête d'or ce plateau n'a pas été atteint.
+```
+
+A gauche la courbe représentant l'accumulation de taxons observés pour chaque collection effectuée. Lorsque la courbe atteint un plateau, on peut considérer que la plupart des taxons composant la communauté ont été observés. Après le plateau, à chaque nouvelle partie jouée, peu de nouvelles espèces sont observées. Ce graphes donnent donc une estimation du nombre de parties à jouer pour observer la plupart des espèces sur le site.
+
+```{r}
+func_richesse_cum_session(dt_spipoll, couleur = "steelblue", titre = "PLAINE COMMUNE")  #+ func_richesse_cum_session(dt_spipoll_idf, couleur = "green", titre = "IDF") + func_richesse_cum_session(dt_spipoll_total, couleur = "purple", titre = "NATIONAL")
+```
+
+En IDF, on aperçoit un plateau (imparfait) à partir de 5000 parties. On peut s'attendre à ce que sur une échelle géographique plus restreinte, ce plateau soit atteint plus vite comme il y a moins de taxons à observer.
+
+## ...la communauté spipollienne de votre site
+
+**Valider les observations des autres spipollien.ne.s :**
+
+La communauté spipollienne de votre site est constituée des participant.e.s qui valident et commentent les observations des autres spipollien.ne.s. Les observations ne sont considérées *"valides"* qu'après 3 validations, d'où l'importance de s'impliquer dans la communauté Spipoll !
+
+*(filtre : pas de filtre)*
+
+-   Nombre de valideurs-valideuses sur le site **: `r nb_tot_valideurs`**
+
+-   Pourcentage d'observations validées 3 fois : **`r pourcent_valide` %**
+
+*(filtre : pas de filtre)*
+
+```{r}
+func_plot_commu_sankey()
+```
+
+# REFERENTIELS
+
+NB : Je considère les sessions "valides" pour le référentiel, ie les sessions pour lesquels il y a au moins un taxon de validé. Je filtre ensuite dans ces sessions les taxons qui n'ont pas été validé.
+
+## panorama des référentiels
+
+Les différents filtres pour les référentiels : - Métropole Grand Paris - couverture sol (imperméable) - Biogéorégions - plantes (filtre le plus important) : considérer les plantes observées sur site
+
+Les combinaisons possibles de ces filtres pour former les référentiels : - MGP - MGP + couverture du sol - plantes site - plantes site + couverture sol - plante site + couverture sol + biogeoregion - plante site + couverture sol + MGP
+
+Au sujet du filtre "couverture sol" : Pour Le village des Médias : 60 % de couverture imperméable Pour le Village des athlètes : 80 % de couverture imperméable On prend un pourcentage de +- 15% en matière de couverture imperméable pour le filtre "couverture imperméable"
+
+```{r}
+# script de calcul des référentiels en combinant PLANTE + COUV_SOL + REGION
+
+# changement de nom pour adaptation au script
+dt_spipoll_tot = dt_spipoll_total
+dt_spip_valide = dt_spipoll_total_valid
+source("programs/calcul_ref_spipoll.R")
+rm(dt_spipoll_tot, dt_spip_valide)
+
+# DF de sortie : df_ref_session_ecolo
+# df regroupant les différents référentiels pour les sessions sur l'emprise de plaine commune, les sessions qui y sont associées et toutes les informations sur ces session 
+
+# DF DE BASE POUR LES CALCUL AVEC UN REFERENTIEL SPIPOLL
+# données de toutes les sessions à l'échelle nationale qui se trouvent dans les référentiels des sessions locales
+temp = df_ref_session_ecolo_VA %>%
+  
+  # selection des sessions locales
+  filter(session_id %in% unique(dt_spipoll$session_id)) %>%
+  unique() %>%
+  filter(!is.na(ref_choisi)) %>%
+  group_by(ref_choisi) %>%
+  # les referentiels et le nombre de sessions qui y sont associées localement
+  mutate(nb_session_concernees = n_distinct(session_id)) %>%
+  ungroup() #%>%
+
+# rappel : df_ref_session_ecolo_VA
+# = paysage local avec les mentions "urbain+" lorsque la session est dans une zone urbaine similaire au site
+
+# recuperation des sessions formant les référentiels dans la DB nationale spipoll
+dt_sessions_liees = df_ref_session_ecolo_VA %>%
+  filter(ref_lies %in% unique(temp$ref_choisi)) %>%
+  select(session_id, ref_lies) %>%
+  unique() %>%
+  # on join avec la table total des sessions "valides" pour pouvoir calculer la richesse observée par session
+  left_join(dt_spipoll_total_valid) # a ce stade on a toutes les session_id nationales associés aux référentiels associés aux plantes observées localement
+
+
+  
+# je sauvegarde les sessions vides pour les mettre dans le df final
+temp_sessions_vides = dt_sessions_liees %>%
+  filter(is.na(observation_id))
+
+#df final avec les sessions clean et les sessions vides
+df_ref_plaineco = dt_sessions_liees %>%
+  # retirer les insectes pas encore validés des sessions valides
+  filter(nb_validation == 3)  %>%
+  # ajouter les sessions vides
+  bind_rows(temp_sessions_vides) 
+
+rm(temp_sessions_vides)
+
+
+
+```
+
+## exemple d'application : richesse moyenne sur le site
+
+```{r}
+
+# Richesse en insectes observée sur le site : 
+
+dt_richesse_site = dt_spipoll %>%
+  left_join(df_ref_session_ecolo_VA) %>%
+  unique() %>%
+  filter(!is.na(ref_choisi)) %>%
+  
+  group_by(session_id, ref_choisi) %>%
+  mutate(nb_tax_session = n_distinct(taxon)) %>%
+  ungroup() %>%
+  group_by(ref_choisi) %>%
+  mutate(nb_session_par_ref = n_distinct(session_id)) %>%
+  
+  # je ne garde les referentiels que s'il y a 3 sessions réalisées localement
+  # filter(nb_session_par_ref > 2) %>%
+  
+  mutate(moy_riches_ref = mean(nb_tax_session)) %>%
+  ungroup() %>%
+  select( ref_choisi, moy_riches_ref) %>%
+  unique() %>%
+  mutate(echelle = "site")
+
+# ggplot(dt_richesse_site %>% select(ref_choisi, moy_riches_ref) %>% unique(), aes(x = "referentiel", y = moy_riches_ref)) +
+#   geom_boxplot(fill = "#F76E5EFF") +
+#   geom_jitter() +
+#   annotate("text",
+#            label = paste0("nombre de référentiels différents sur le site : ", n_distinct(dt_richesse_site$ref_choisi)), 
+#            x = 1, 
+#            y = 0.5) +
+#   theme_minimal() +
+#   labs(title = "exemple avec un site dont l'emprise est Plaine Commune\n Moyenne des richesses en insectes des référentiels")
+  
+ 
+
+
+# df donnant la richesse moyenne en taxons pour chacun des référentiels des sessions du site
+df_richesse_moy_ref_plaineco = df_ref_plaineco %>%
+  group_by(session_id, ref_lies) %>%
+  reframe(nb_tax_session = n_distinct(taxon)) %>%
+  ungroup() %>%
+  group_by(ref_lies) %>%
+  mutate(moy_riches_ref = mean(nb_tax_session)) %>%
+  ungroup() %>%
+  select( ref_lies, moy_riches_ref) %>%
+  mutate(echelle = "referentiel") #%>%
+  
+    # je ne garde les referentiels que s'il y a 3 sessions réalisées localement
+  # filter(ref_choisi %in% dt_richesse_site$ref_choisi)
+
+# 
+# ggplot(df_richesse_moy_ref_plaineco %>% select(ref_choisi, moy_riches_ref) %>% unique(), aes(x = "referentiel", y = moy_riches_ref)) +
+#   geom_boxplot(fill = "#72E1E1FF") +
+#   geom_jitter() +
+#   annotate("text",
+#            label = paste0("nombre de référentiels différents sur le site : ", n_distinct(df_richesse_moy_ref_plaineco$ref_choisi)), 
+#            x = 1, 
+#            y = 0.5) +
+#   theme_minimal() +
+#   labs(title = "exemple avec un site dont l'emprise est Plaine Commune\n Moyenne des richesses en insectes des référentiels")
+#   
+#   
+
+
+
+```
+
+local et reférentiel sur la même figure
+
+```{r}
+
+df_richesse_moy_ref_plaineco = df_richesse_moy_ref_plaineco %>%
+  rename(ref_choisi = ref_lies)
+
+bind_riches_local_ref = dt_richesse_site %>% 
+  bind_rows(df_richesse_moy_ref_plaineco) %>%
+  unique() 
+
+# plot_riches_moy = 
+  ggplot(bind_riches_local_ref %>% select(ref_choisi, moy_riches_ref, echelle) %>% unique(), aes(x = echelle, y = moy_riches_ref, fill = echelle)) +
+  geom_boxplot() +
+  geom_jitter() +
+  # annotate("text",
+  #          label = paste0("nombre de référentiels différents sur le site : ", n_distinct(dt_richesse_site$ref_choisi)),
+  #          x = 1,
+  #          y = 0.5) +
+  theme_minimal() +
+  labs(title = "Exemple avec un 'site' dont l'emprise est Plaine Commune\nMoyenne des richesses en insectes par plante observée \npour différents référentiels\nFiltre sur les sessions locales : 3 sessions min pour considérer le ref", 
+       y = "Richesse moyenne en insectes par plante")
+
+
+# graphe avec coord parallèles
+# Libraries
+library(GGally)
+
+bind_long = bind_riches_local_ref %>% 
+  pivot_wider(names_from = echelle, values_from = moy_riches_ref) %>%
+  mutate(jugement = case_when(site > referentiel ~ "positif",
+                              TRUE ~ "negatif")) %>%
+  select(ref_choisi, referentiel, site, jugement)
+
+
+
+# Plot
+# plot_parralel_coord = 
+ggparcoord(bind_long,
+    columns = 2:3, groupColumn = 4,
+    scale = "Globalminmax", 
+    showPoints = TRUE
+    
+    ) +
+    theme_minimal() +
+  labs(y = "Richesse moyenne en insectes par plante")
+
+```
+
+```{r}
+
+
+
+
+
+```
